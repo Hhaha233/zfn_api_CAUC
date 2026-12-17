@@ -29,6 +29,15 @@ RASPIANIE = [
 ]
 
 
+class _ApiError(Exception):
+    """内部异常：携带业务状态码和提示信息。"""
+
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+        self.msg = msg
+
+
 class Client:
     raspisanie = []
     ignore_type = []
@@ -58,6 +67,65 @@ class Client:
         self.sess.keep_alive = False
         self.cookies = cookies
 
+    # ============= 响应处理 =================
+
+    @staticmethod
+    def _ensure_ok(resp):
+        if resp.status_code != 200:
+            raise _ApiError(2333, "教务系统挂了")
+
+    @staticmethod
+    def _is_login_page(doc):
+        return doc("h5").text().strip() == "用户登录"
+
+    def _raise_if_known_html_error(self, resp):
+        """识别登录失效页、无权限页等已知的 HTML 异常页面。"""
+        text = resp.text or ""
+        if "<" not in text:
+            return
+        doc = pq(text)
+        if self._is_login_page(doc):
+            raise _ApiError(1006, "未登录或已过期，请重新登录")
+        title = doc("title").text().strip()
+        error_title = doc("p.error_title").text().strip()
+        if "无功能权限" in error_title or ("无功能权限" in text and "错误" in title):
+            raise _ApiError(2334, "教务系统未开放该功能权限（无功能权限）")
+        if "错误" in title or "警告" in title:
+            detail = error_title or doc("div.alert-danger").text().strip() or title
+            raise _ApiError(2335, "教务系统返回异常页面：" + detail)
+
+    def _html_text(self, resp):
+        self._ensure_ok(resp)
+        self._raise_if_known_html_error(resp)
+        return resp.text
+
+    def _json(self, resp):
+        self._ensure_ok(resp)
+        text = resp.text or ""
+        try:
+            return resp.json()
+        except ValueError as e:
+            if "<" in text:
+                self._raise_if_known_html_error(resp)
+            raise _ApiError(2335, "教务系统返回了非 JSON 响应或 JSON 无法解析，接口可能已变更") from e
+
+    def _error_result(self, error, action):
+        if isinstance(error, _ApiError):
+            return {"code": error.code, "msg": error.msg}
+        if isinstance(error, exceptions.Timeout):
+            return {"code": 1003, "msg": action + "超时"}
+        if isinstance(error, json.decoder.JSONDecodeError):
+            traceback.print_exc()
+            return {"code": 2335, "msg": "教务系统返回的 JSON 无法解析，接口可能已变更"}
+        if isinstance(error, exceptions.RequestException):
+            traceback.print_exc()
+            return {"code": 2337, "msg": action + "时网络请求异常，请稍后重试"}
+        if isinstance(error, (KeyError, IndexError, AttributeError, TypeError, ValueError)):
+            traceback.print_exc()
+            return {"code": 2336, "msg": action + "时返回的数据结构异常：" + str(error)}
+        traceback.print_exc()
+        return {"code": 5200, "msg": action + "时未记录的错误：" + str(error)}
+
     def login(self, sid, password):
         """登录教务系统"""
         need_verify = False
@@ -66,16 +134,18 @@ class Client:
             req_csrf = self.sess.get(
                 self.login_url, headers=self.headers, timeout=self.timeout
             )
-            if req_csrf.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
+            self._ensure_ok(req_csrf)
             # 获取csrf_token
             doc = pq(req_csrf.text)
             csrf_token = doc("#csrftoken").attr("value")
+            if not csrf_token:
+                raise _ApiError(2336, "登录页缺少 csrfToken，页面结构可能已变更")
             pre_cookies = self.sess.cookies.get_dict()
             # 获取publicKey并加密密码
-            req_pubkey = self.sess.get(
+            req_pubkey_resp = self.sess.get(
                 self.key_url, headers=self.headers, timeout=self.timeout
-            ).json()
+            )
+            req_pubkey = self._json(req_pubkey_resp)
             modulus = req_pubkey["modulus"]
             exponent = req_pubkey["exponent"]
             if str(doc("input#yzm")) == "":
@@ -94,6 +164,7 @@ class Client:
                     data=login_data,
                     timeout=self.timeout,
                 )
+                self._ensure_ok(req_login)
                 doc = pq(req_login.text)
                 tips = doc("p#tips")
                 if str(tips) != "":
@@ -107,6 +178,7 @@ class Client:
             req_kaptcha = self.sess.get(
                 self.kaptcha_url, headers=self.headers, timeout=self.timeout
             )
+            self._ensure_ok(req_kaptcha)
             kaptcha_pic = base64.b64encode(req_kaptcha.content).decode()
             return {
                 "code": 1001,
@@ -125,17 +197,8 @@ class Client:
         except exceptions.Timeout:
             msg = "获取验证码超时" if need_verify else "登录超时"
             return {"code": 1003, "msg": msg}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            msg = "获取验证码时未记录的错误" if need_verify else "登录时未记录的错误"
-            return {"code": 999, "msg": f"{msg}：{str(e)}"}
+            return self._error_result(e, "登录")
 
     def login_with_kaptcha(
         self, sid, csrf_token, cookies, password, modulus, exponent, kaptcha, **kwargs
@@ -156,8 +219,7 @@ class Client:
                 data=login_data,
                 timeout=self.timeout,
             )
-            if req_login.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
+            self._ensure_ok(req_login)
             # 请求登录
             doc = pq(req_login.text)
             tips = doc("p#tips")
@@ -170,78 +232,75 @@ class Client:
             self.cookies = self.sess.cookies.get_dict()
             # 不同学校系统兼容差异
             if not self.cookies.get("route") and cookies.get("route"):
-                route_cookies = {
-                    "JSESSIONID": self.cookies["JSESSIONID"],
-                    "route": cookies["route"],
-                }
-                self.cookies = route_cookies
-            else:
-                return {"code": 1000, "msg": "登录成功", "data": {"cookies": self.cookies}}
+                self.cookies["route"] = cookies["route"]
+            return {"code": 1000, "msg": "登录成功", "data": {"cookies": self.cookies}}
         except exceptions.Timeout:
             return {"code": 1003, "msg": "登录超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": "验证码登录时未记录的错误：" + str(e)}
+            return self._error_result(e, "登录")
 
     def get_info(self):
         """获取个人信息"""
-        url = urljoin(self.base_url, "xsxxxggl/xsxxwh_cxCkDgxsxx.html?gnmkdm=N100801")
+        info_url = urljoin(self.base_url, "xsxxxggl/xsxxwh_cxCkDgxsxx.html")
         try:
-            req_info = self.sess.get(
-                url,
-                headers=self.headers,
-                cookies=self.cookies,
-                timeout=self.timeout,
-            )
-            if req_info.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_info.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
-            info = req_info.json()
-            if info is None:
+            errors = []
+            # N100808 为当前系统的“学生个人信息维护”，N100801 为旧版查询功能代码。
+            # 先尝试新接口，失败时回退旧接口，最后再回退旧版 HTML 页面。
+            for gnmkdm in ("N100808", "N100801"):
+                req_info = self.sess.get(
+                    info_url,
+                    params={"gnmkdm": gnmkdm},
+                    headers=self.headers,
+                    cookies=self.cookies,
+                    timeout=self.timeout,
+                )
+                try:
+                    info = self._json(req_info)
+                except _ApiError as e:
+                    if e.code in (2334, 2335):
+                        errors.append(e)
+                        continue
+                    raise
+                if info is None:
+                    return self._get_info()
+                if not isinstance(info, dict):
+                    raise _ApiError(2336, "教务系统返回的个人信息格式异常")
+                if not info.get("xh"):
+                    raise _ApiError(2336, "教务系统返回的个人信息缺少学号字段")
+                result = {
+                    "sid": info.get("xh"),
+                    "name": info.get("xm"),
+                    "college_name": info.get("zsjg_id") or info.get("jg_id"),
+                    "major_name": info.get("zszyh_id") or info.get("zyh_id"),
+                    "class_name": info.get("bh_id") or info.get("xjztdm"),
+                    "status": info.get("xjztdm"),
+                    # N100808 可能不返回以下字段（如 rxrq/jg/yzbm/sjhm/gddh/dzyx），缺失时保持为 None。
+                    "enrollment_date": info.get("rxrq"),
+                    "candidate_number": info.get("ksh"),
+                    "graduation_school": info.get("byzx"),
+                    "domicile": info.get("jg"),
+                    "postal_code": info.get("yzbm"),
+                    "politics_status": info.get("zzmmm"),
+                    "nationality": info.get("mzm"),
+                    "education": info.get("pyccdm"),
+                    "phone_number": info.get("sjhm"),
+                    "parents_number": info.get("gddh"),
+                    "email": info.get("dzyx"),
+                    "birthday": info.get("csrq"),
+                    "id_number": info.get("zjhm"),
+                }
+                return {"code": 1000, "msg": "获取个人信息成功", "data": result}
+            try:
                 return self._get_info()
-            result = {
-                "sid": info.get("xh"),
-                "name": info.get("xm"),
-                "college_name": info.get("zsjg_id", info.get("jg_id")),
-                "major_name": info.get("zszyh_id", info.get("zyh_id")),
-                "class_name": info.get("bh_id", info.get("xjztdm")),
-                "status": info.get("xjztdm"),
-                "enrollment_date": info.get("rxrq"),
-                "candidate_number": info.get("ksh"),
-                "graduation_school": info.get("byzx"),
-                "domicile": info.get("jg"),
-                "postal_code": info.get("yzbm"),
-                "politics_status": info.get("zzmmm"),
-                "nationality": info.get("mzm"),
-                "education": info.get("pyccdm"),
-                "phone_number": info.get("sjhm"),
-                "parents_number": info.get("gddh"),
-                "email": info.get("dzyx"),
-                "birthday": info.get("csrq"),
-                "id_number": info.get("zjhm"),
-            }
-            return {"code": 1000, "msg": "获取个人信息成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取个人信息超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
+            except _ApiError as e:
+                if e.code not in (2334, 2335):
+                    raise
+                errors.append(e)
+            if errors:
+                raise errors[-1]
+            raise _ApiError(2335, "教务系统返回了异常响应")
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": "获取个人信息时未记录的错误：" + str(e)}
+            return self._error_result(e, "获取个人信息")
 
     def _get_info(self):
         """获取个人信息"""
@@ -250,11 +309,7 @@ class Client:
             req_info = self.sess.get(
                 url, headers=self.headers, cookies=self.cookies, timeout=self.timeout
             )
-            if req_info.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_info.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
+            doc = pq(self._html_text(req_info))
             pending_result = {}
             # 学生基本信息
             for ul_item in doc.find("div.col-sm-6").items():
@@ -271,11 +326,22 @@ class Client:
                 value = pq(content).find("div.col-sm-8 p.form-control-static").text()
                 # 到这一步，解析到的数据基本就是一个键值对形式的html数据了，比如"[学号：]:123456"
                 pending_result[key] = value
+            if not pending_result:
+                raise _ApiError(2336, "教务系统返回的个人信息页面结构异常")
+            if pending_result.get("学号：") is None:
+                raise _ApiError(2336, "教务系统返回的个人信息页面缺少学号")
             if pending_result.get("学号：") == "":
                 return {
                     "code": 1014,
                     "msg": "当前学年学期无学生时盒数据，您可能已经毕业了。\n\n如果是专升本同学，请使用专升本后的新学号登录～",
                 }
+            if pending_result.get("姓名：") is None:
+                raise _ApiError(2336, "教务系统返回的个人信息页面缺少姓名")
+
+            def pick(key, default="无"):
+                value = pending_result.get(key)
+                return default if value is None or value == "" else value
+
             result = {
                 "sid": pending_result["学号："],
                 "name": pending_result["姓名："],
@@ -285,22 +351,12 @@ class Client:
                 # "status": "无" if pending_result.get("学籍状态：") == '' else pending_result["学籍状态："],
                 # "entry_date": "无" if pending_result.get("入学日期：") == '' else pending_result["入学日期："],
                 # "graduation_school": "无" if pending_result.get("毕业中学：") == '' else pending_result["毕业中学："],
-                "domicile": "无"
-                if pending_result.get("籍贯：") == ""
-                else pending_result["籍贯："],
-                "phone_number": "无"
-                if pending_result.get("手机号码：") == ""
-                else pending_result["手机号码："],
+                "domicile": pick("籍贯："),
+                "phone_number": pick("手机号码："),
                 "parents_number": "无",
-                "email": "无"
-                if pending_result.get("电子邮箱：") == ""
-                else pending_result["电子邮箱："],
-                "political_status": "无"
-                if pending_result.get("政治面貌：") == ""
-                else pending_result["政治面貌："],
-                "national": "无"
-                if pending_result.get("民族：") == ""
-                else pending_result["民族："],
+                "email": pick("电子邮箱："),
+                "political_status": pick("政治面貌："),
+                "national": pick("民族："),
                 # "education": "无" if pending_result.get("培养层次：") == '' else pending_result["培养层次："],
                 # "postal_code": "无" if pending_result.get("邮政编码：") == '' else pending_result["邮政编码："],
                 # "grade": int(pending_result["学号："][0:4]),
@@ -309,15 +365,9 @@ class Client:
                 # 如果在个人信息页面获取到了学院班级
                 result.update(
                     {
-                        "college_name": "无"
-                        if pending_result.get("学院名称：") == ""
-                        else pending_result["学院名称："],
-                        "major_name": "无"
-                        if pending_result.get("专业名称：") == ""
-                        else pending_result["专业名称："],
-                        "class_name": "无"
-                        if pending_result.get("班级名称：") == ""
-                        else pending_result["班级名称："],
+                        "college_name": pick("学院名称："),
+                        "major_name": pick("专业名称："),
+                        "class_name": pick("班级名称："),
                     }
                 )
             else:
@@ -334,7 +384,7 @@ class Client:
                     data={"offDetails": "1", "gnmkdm": "N106005", "czdmKey": "00"},
                 )
                 _doc = pq(_req_info.text)
-                if _doc("p.error_title").text() != "无功能权限，":
+                if "无功能权限" not in _doc("p.error_title").text():
                     # 通过学生证补办申请入口，来补全部分信息
                     for ul_item in _doc.find("div.col-sm-6").items():
                         content = pq(ul_item).find("div.form-group")
@@ -349,30 +399,14 @@ class Client:
                         pending_result[key] = value
                     result.update(
                         {
-                            "college_name": "无"
-                            if pending_result.get("学院：") is None
-                            else pending_result["学院："],
-                            "major_name": "无"
-                            if pending_result.get("专业：") is None
-                            else pending_result["专业："],
-                            "class_name": "无"
-                            if pending_result.get("班级：") is None
-                            else pending_result["班级："],
+                            "college_name": pick("学院："),
+                            "major_name": pick("专业："),
+                            "class_name": pick("班级："),
                         }
                     )
             return {"code": 1000, "msg": "获取个人信息成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取个人信息超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": "获取个人信息时未记录的错误：" + str(e)}
+            return self._error_result(e, "获取个人信息")
 
     def get_grade(self, year: int, term: int = 0, use_personal_info: bool = False):
         """
@@ -407,12 +441,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_grade.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_grade.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
-            grade = req_grade.json()
+            grade = self._json(req_grade)
             grade_items = grade.get("items")
             if not grade_items:
                 return {"code": 1005, "msg": "获取内容为空"}
@@ -441,18 +470,8 @@ class Client:
                 ],
             }
             return {"code": 1000, "msg": "获取成绩成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取成绩超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": "获取成绩时未记录的错误：" + str(e)}
+            return self._error_result(e, "获取成绩")
 
     def get_exam_schedule(self, year: int, term: int = 0):
         """获取考试信息"""
@@ -482,12 +501,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_grade.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_grade.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
-            grade = req_grade.json()
+            grade = self._json(req_grade)
             grade_items = grade.get("items")
             if not grade_items:
                 return {"code": 1005, "msg": "获取内容为空"}
@@ -519,18 +533,8 @@ class Client:
                 ],
             }
             return {"code": 1000, "msg": "获取考试信息成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取考试信息超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": "获取考试信息时未记录的错误：" + str(e)}
+            return self._error_result(e, "获取考试信息")
 
     def get_schedule(self, year: int, term: int):
         """获取课程表信息"""
@@ -546,12 +550,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_schedule.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_schedule.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
-            schedule = req_schedule.json()
+            schedule = self._json(req_schedule)
             if not schedule.get("kbList"):
                 return {"code": 1005, "msg": "获取内容为空"}
             result = {
@@ -586,18 +585,8 @@ class Client:
             }
             result = self.split_merge_display(result)
             return {"code": 1000, "msg": "获取课表成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取课表超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": "获取课表时未记录的错误：" + str(e)}
+            return self._error_result(e, "获取课表")
 
     def get_academia(self):
         """获取学业生涯情况"""
@@ -616,11 +605,8 @@ class Client:
                 timeout=self.timeout,
                 stream=True,
             )
-            if req_main.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc_main = pq(req_main.text)
-            if doc_main("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
+            main_text = self._html_text(req_main)
+            doc_main = pq(main_text)
             if str(doc_main("div.alert-danger")) != "":
                 return {"code": 998, "msg": doc_main("div.alert-danger").text()}
             sid = doc_main("form#form input#xh_id").attr("value")
@@ -629,17 +615,18 @@ class Client:
             )
             sid = doc_main("input#xh_id").attr("value")
             statistics = self.get_academia_statistics(display_statistics)
-            type_statistics = self.get_academia_type_statistics(req_main.text)
+            type_statistics = self.get_academia_type_statistics(main_text)
             details = {}
             for type in type_statistics.keys():
-                details[type] = self.sess.post(
+                req_details = self.sess.post(
                     url_info,
                     headers=self.headers,
                     data={"xfyqjd_id": type_statistics[type]["id"]},
                     cookies=self.cookies,
                     timeout=self.timeout,
                     stream=True,
-                ).json()
+                )
+                details[type] = self._json(req_details)
             result = {
                 "sid": sid,
                 "statistics": statistics,
@@ -669,18 +656,8 @@ class Client:
                 ],
             }
             return {"code": 1000, "msg": "获取学业情况成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取学业情况超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": "获取学业情况时未记录的错误：" + str(e)}
+            return self._error_result(e, "获取学业情况")
 
     def get_academia_pdf(self):
         """获取学业生涯（学生成绩总表）pdf"""
@@ -719,11 +696,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_view.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_view.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
+            self._html_text(req_view)
             # Window接口
             data_window = {"xh": ""}
             self.sess.post(
@@ -773,10 +746,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            doc = pq(req_file.text)
-            if "错误" in doc("title").text():
-                error = doc("p.error_title").text()
-                return {"code": 998, "msg": error}
+            file_text = self._html_text(req_file)
             # 进度接口
             data_progress = {
                 "key": "score_print_processed",
@@ -792,7 +762,7 @@ class Client:
             )
             # 生成PDF文件URL
             pdf = (
-                req_file.text.replace("#成功", "")
+                file_text.replace("#成功", "")
                 .replace('"', "")
                 .replace("/", "\\")
                 .replace("\\\\", "/")
@@ -804,20 +774,11 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout + 2,
             )
+            self._ensure_ok(req_pdf)
             result = req_pdf.content  # 二进制内容
             return {"code": 1000, "msg": "获取学生成绩总表pdf成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取成绩总表pdf超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": "获取成绩总表pdf时未记录的错误：" + str(e)}
+            return self._error_result(e, "获取成绩总表pdf")
 
     def get_schedule_pdf(self, year: int, term: int, name: str = "导出"):
         """获取课表pdf"""
@@ -859,11 +820,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_policy.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_policy.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
+            self._html_text(req_policy)
             # 获取PDF文件URL
             file_params = {"doType": "table"}
             req_file = self.sess.post(
@@ -874,24 +831,14 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            doc = pq(req_file.text)
-            if "错误" in doc("title").text():
-                error = doc("p.error_title").text()
-                return {"code": 998, "msg": error}
+            self._ensure_ok(req_file)
+            if req_file.content.lstrip().startswith(b"<"):
+                self._html_text(req_file)
+                raise _ApiError(2335, "获取课程表pdf时返回了非 PDF 响应")
             result = req_file.content  # 二进制内容
             return {"code": 1000, "msg": "获取课程表pdf成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取课程表pdf超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": "获取课程表pdf时未记录的错误：" + str(e)}
+            return self._error_result(e, "获取课程表pdf")
 
     def get_notifications(self):
         """获取通知消息"""
@@ -915,29 +862,14 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_notification.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_notification.text)
-            if doc("h5").text() == "用户登录" or "错误" in doc("title").text():
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
-            notifications = req_notification.json()
+            notifications = self._json(req_notification)
             result = [
                 {**self.split_notifications(i), "create_time": i.get("cjsj")}
                 for i in notifications.get("items")
             ]
             return {"code": 1000, "msg": "获取消息成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取消息超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": "获取消息时未记录的错误：" + str(e)}
+            return self._error_result(e, "获取消息")
 
     def get_selected_courses(self, year: int, term: int):
         """获取已选课程信息"""
@@ -956,12 +888,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_selected.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_selected.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
-            selected = req_selected.json()
+            selected = self._json(req_selected)
             result = {
                 "year": year,
                 "term": temp_term,
@@ -987,18 +914,8 @@ class Client:
                 ],
             }
             return {"code": 1000, "msg": "获取已选课程成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取已选课程超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": f"获取已选课程时未记录的错误：{str(e)}"}    
+            return self._error_result(e, "获取已选课程")
 
     def get_selected_courses2(self, year: int = 0, term: int = 0):
         """获取已选课程信息2"""
@@ -1007,11 +924,11 @@ class Client:
                 self.base_url,
                 "/xsxxxggl/xsxxwh_cxXsxkxx.html?gnmkdm=N100801",
             )
+            temp_term = term
             if (year == 0 or term == 0):
                 year = ""
                 term = ""
             else:
-                temp_term = term
                 term = term**2 * 3
             data = {
                 "xnm": str(year),
@@ -1030,12 +947,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_selected.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_selected.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
-            selected = req_selected.json()
+            selected = self._json(req_selected)
             result = {
                 "year": year,
                 "term": temp_term,
@@ -1054,21 +966,8 @@ class Client:
                 ],
             }
             return {"code": 1000, "msg": "获取已选课程2成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取已选课程2超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {
-                "code": 2333,
-                "msg": "请重试，若多次失败可能是系统错误维护或需更新接口",
-            }
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": f"获取已选课程2时未记录的错误：{str(e)}"}
+            return self._error_result(e, "获取已选课程2")
 
     def get_block_courses(self, year: int, term: int, block: int):
         """获取板块课选课列表"""
@@ -1085,11 +984,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_head_data.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_head_data.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
+            doc = pq(self._html_text(req_head_data))
             if str(doc("div.nodata")) != "":
                 return {"code": 998, "msg": doc("div.nodata").text()}
             got_credit_list = [i for i in doc("font[color='red']").items()]
@@ -1131,7 +1026,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            doc_display = pq(req_display_data.text)
+            doc_display = pq(self._html_text(req_display_data))
             display_data = {}
             for display_data_content in doc_display("input[type='hidden']").items():
                 name = display_data_content.get("name")
@@ -1172,7 +1067,7 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            jkch_res = kch_res.json()
+            jkch_res = self._json(kch_res)
             bkk_data = {
                 "bklx_id": head_data["bklx_id"],
                 "xkxnm": str(year),
@@ -1199,9 +1094,9 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            jbkk_res = bkk_res.json()
+            jbkk_res = self._json(bkk_res)
             if block != 3 and (len(jkch_res["tmpList"]) != len(jbkk_res)):
-                return {"code": 999, "msg": "板块课编号及长度错误"}
+                raise _ApiError(2336, "板块课编号及长度错误")
             temp_list = jkch_res["tmpList"]
             block_list = jbkk_res
             for i in range(len(temp_list)):
@@ -1228,18 +1123,8 @@ class Client:
                 ],
             }
             return {"code": 1000, "msg": "获取板块课信息成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "获取板块课信息超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": f"获取板块课信息时未记录的错误：{str(e)}"}
+            return self._error_result(e, "获取板块课信息")
 
     def select_course(
         self,
@@ -1281,25 +1166,10 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_select.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_select.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
-            result = req_select.json()
+            result = self._json(req_select)
             return {"code": 1000, "msg": "选课成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "选课超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": f"选课时未记录的错误：{str(e)}"}
+            return self._error_result(e, "选课")
 
     def cancel_course(self, do_id: str, course_id: str, year: int, term: int):
         """取消选课"""
@@ -1321,25 +1191,11 @@ class Client:
                 cookies=self.cookies,
                 timeout=self.timeout,
             )
-            if req_cancel.status_code != 200:
-                return {"code": 2333, "msg": "教务系统挂了"}
-            doc = pq(req_cancel.text)
-            if doc("h5").text() == "用户登录":
-                return {"code": 1006, "msg": "未登录或已过期，请重新登录"}
-            result = {"status": re.findall(r"(\d+)", req_cancel.text)[0]}
+            cancel_text = self._html_text(req_cancel)
+            result = {"status": re.findall(r"(\d+)", cancel_text)[0]}
             return {"code": 1000, "msg": "退课成功", "data": result}
-        except exceptions.Timeout:
-            return {"code": 1003, "msg": "选课超时"}
-        except (
-            exceptions.RequestException,
-            json.decoder.JSONDecodeError,
-            AttributeError,
-        ):
-            traceback.print_exc()
-            return {"code": 2333, "msg": "请重试，若多次失败可能是系统错误维护或需更新接口"}
         except Exception as e:
-            traceback.print_exc()
-            return {"code": 999, "msg": f"选课时未记录的错误：{str(e)}"}
+            return self._error_result(e, "退课")
 
     # ============= utils =================
 
